@@ -103,6 +103,12 @@ type DB struct {
 	// Do not change concurrently with calls to Batch.
 	MaxBatchDelay time.Duration
 
+	// MinBatchDelay enables adaptive batching when positive and smaller
+	// than MaxBatchDelay. Sparse writes start with this shorter delay.
+	// Full batches still run immediately. The zero value keeps a fixed delay.
+	// Do not change concurrently with calls to Batch.
+	MinBatchDelay time.Duration
+
 	// AllocSize is the amount of space allocated when the database
 	// needs to create new pages. This is done to amortize the cost
 	// of truncate() and fsync() when growing the data file.
@@ -137,8 +143,9 @@ type DB struct {
 
 	pagePool sync.Pool
 
-	batchMu sync.Mutex
-	batch   *batch
+	batchMu   sync.Mutex
+	batch     *batch
+	batchLoad batchLoad // protected by batchMu
 	// batchRunMu is held by the batch that runs, from before it is
 	// detached until its results are sent. Meanwhile db.batch keeps
 	// taking calls until it is full.
@@ -971,7 +978,12 @@ func (db *DB) Batch(fn func(*Tx) error) error {
 		db.batch = &batch{
 			db: db,
 		}
-		db.batch.timer = time.AfterFunc(db.MaxBatchDelay, db.batch.trigger)
+		delay := db.MaxBatchDelay
+		if db.MinBatchDelay > 0 && db.MinBatchDelay < delay {
+			delay = db.batchLoad.delay(time.Now(), db.MinBatchDelay, delay)
+			db.batch.adaptive = true
+		}
+		db.batch.timer = time.AfterFunc(delay, db.batch.trigger)
 	}
 	db.batch.calls = append(db.batch.calls, call{fn: fn, err: errCh})
 	if len(db.batch.calls) >= db.MaxBatchSize {
@@ -994,10 +1006,11 @@ type call struct {
 }
 
 type batch struct {
-	db    *DB
-	timer *time.Timer
-	start sync.Once
-	calls []call
+	db       *DB
+	timer    *time.Timer
+	start    sync.Once
+	calls    []call
+	adaptive bool
 }
 
 // trigger runs the batch if it hasn't already been run.
@@ -1022,6 +1035,10 @@ func (b *batch) run() {
 	}
 	b.db.batchMu.Unlock()
 
+	var started time.Time
+	if b.adaptive {
+		started = time.Now()
+	}
 retry:
 	for len(b.calls) > 0 {
 		var failIdx = -1
@@ -1044,6 +1061,17 @@ retry:
 			// tell the submitter re-run it solo, continue with the rest of the batch
 			c.err <- trySolo
 			continue retry
+		}
+
+		if b.adaptive && err == nil {
+			elapsed := time.Since(started)
+			b.db.batchMu.Lock()
+			b.db.batchLoad.calls += len(b.calls)
+			// A slow commit alone does not justify more waiting.
+			if b.db.batch != nil {
+				b.db.batchLoad.busy += elapsed
+			}
+			b.db.batchMu.Unlock()
 		}
 
 		// pass success, or bolt internal errors, to all callers
