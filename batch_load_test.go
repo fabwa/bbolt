@@ -3,6 +3,7 @@ package bbolt
 import (
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -41,6 +42,18 @@ func TestBatchLoad(t *testing.T) {
 	}
 	require.Equal(t, 3*ms, l.delay(now, 3*ms, 4*ms))
 	require.Equal(t, 2*ms, l.delay(now, ms, 2*ms))
+}
+
+func TestBatchLoadBounds(t *testing.T) {
+	const ceiling = time.Duration(math.MaxInt64)
+	const floor = ceiling/2 + 1
+	now := time.Unix(1, 0)
+	var l batchLoad
+	require.Equal(t, floor, l.delay(now, floor, ceiling))
+	l.calls, l.busy = 8, 125*time.Millisecond
+	// No early decision. At the boundary, doubling must not overflow.
+	require.Equal(t, floor, l.delay(now.Add(249*time.Millisecond), floor, ceiling))
+	require.Equal(t, ceiling, l.delay(now.Add(250*time.Millisecond), floor, ceiling))
 }
 
 func TestAdaptiveBatch(t *testing.T) {
@@ -108,6 +121,12 @@ func TestAdaptiveBatchSingleWriter(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	db.MinBatchDelay = time.Millisecond
+
+	// Neither the rejected batch nor its solo retry contributes a sample.
+	rejected := errors.New("rejected")
+	require.ErrorIs(t, db.Batch(func(*Tx) error { return rejected }), rejected)
+	require.Zero(t, db.batchLoad.calls)
+
 	require.NoError(t, db.Batch(func(*Tx) error { return nil }))
 	require.Equal(t, 1, db.batchLoad.calls)
 	require.Zero(t, db.batchLoad.busy)

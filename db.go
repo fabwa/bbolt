@@ -105,7 +105,8 @@ type DB struct {
 
 	// MinBatchDelay enables adaptive batching when positive and smaller
 	// than MaxBatchDelay. Sparse writes start with this shorter delay.
-	// Full batches still run immediately. The zero value keeps a fixed delay.
+	// The delay ends when the batch is ready. It may still wait for a writer.
+	// A full batch is always ready. The zero value keeps a fixed delay.
 	// Do not change concurrently with calls to Batch.
 	MinBatchDelay time.Duration
 
@@ -966,7 +967,8 @@ func (db *DB) View(fn func(*Tx) error) error {
 // caller.
 //
 // The maximum batch size and delay can be adjusted with DB.MaxBatchSize
-// and DB.MaxBatchDelay, respectively.
+// and DB.MaxBatchDelay, respectively. Set DB.MinBatchDelay to let sparse
+// batches become ready sooner.
 //
 // Batch is only useful when there are multiple goroutines calling it.
 func (db *DB) Batch(fn func(*Tx) error) error {
